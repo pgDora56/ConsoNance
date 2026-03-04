@@ -18,10 +18,11 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"log"
-	"math"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -31,7 +32,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bwmarrin/discordgo"
+	"github.com/disgoorg/disgo"
+	"github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/gateway"
+	"github.com/disgoorg/disgo/voice"
+	"github.com/disgoorg/godave/golibdave"
+	"github.com/disgoorg/snowflake/v2"
 	"github.com/gen2brain/malgo"
 	"gopkg.in/yaml.v3"
 	"layeh.com/gopus"
@@ -40,18 +48,20 @@ import (
 // Bot state management
 type BotState struct {
 	sync.RWMutex
-	voiceConnection *discordgo.VoiceConnection
-	guildID         string
-	channelID       string
-	audioDeviceName string
-	isStreaming     bool
-	stopStreaming   chan bool
+	voiceConn        voice.Conn   // interface: always assign nil directly to avoid interface-nil pitfall
+	guildID          snowflake.ID
+	channelID        snowflake.ID
+	audioDeviceName  string
+	isStreaming      bool
+	stopStreaming    chan bool // buffered(1): non-blocking send to stop streaming safely
+	manualDisconnect bool     // set to true on manual disconnect to prevent reconnection
 }
 
 var (
-	botState *BotState
-	config   *Config
-	session  *discordgo.Session
+	botState  *BotState
+	config    *Config
+	client    *bot.Client
+	botUserID snowflake.ID
 )
 
 // Config structure
@@ -65,24 +75,28 @@ type Config struct {
 
 // setupLogFile creates a log file and configures logging to both file and console
 func setupLogFile() (*os.File, error) {
-	// logsディレクトリを作成
 	logsDir := "logs"
 	if err := os.MkdirAll(logsDir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create logs directory: %w", err)
 	}
 
-	// タイムスタンプ付きのログファイル名を生成
 	timestamp := time.Now().Format("20060102_150405")
 	logFileName := filepath.Join(logsDir, fmt.Sprintf("consonance_%s.log", timestamp))
 
-	// ログファイルを作成
 	logFile, err := os.OpenFile(logFileName, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create log file: %w", err)
 	}
 
-	// コンソールとファイルの両方に出力するように設定
 	multiWriter := io.MultiWriter(os.Stdout, logFile)
+	log.SetOutput(multiWriter)
+	log.SetFlags(log.Ldate | log.Ltime | log.Lshortfile)
+
+	// disgo の内部ログ (slog.Default) を LevelWarn に設定して DEBUG/INFO を抑制する
+	// slog.SetDefault は内部で log.SetOutput を上書きするため、直後に再設定する
+	slogHandler := slog.NewTextHandler(multiWriter, &slog.HandlerOptions{Level: slog.LevelWarn})
+	slog.SetDefault(slog.New(slogHandler))
+	// slog.SetDefault に上書きされた log パッケージの設定を復元する（自前のログを守る）
 	log.SetOutput(multiWriter)
 	log.SetFlags(log.Ldate | log.Ltime | log.Lshortfile)
 
@@ -90,13 +104,11 @@ func setupLogFile() (*os.File, error) {
 }
 
 func main() {
-	// バージョン情報を表示
 	fmt.Println("==========================================")
 	fmt.Printf("  %s\n", GetVersionString())
 	fmt.Println("==========================================")
 	fmt.Println()
 
-	// ログファイルのセットアップ
 	logFile, err := setupLogFile()
 	if err != nil {
 		log.Printf("Warning: Failed to setup log file: %v (continuing with console only)", err)
@@ -105,7 +117,6 @@ func main() {
 		log.Println("Log file created successfully")
 	}
 
-	// panicをキャッチしてログに記録
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("PANIC: %v", r)
@@ -114,13 +125,11 @@ func main() {
 		}
 	}()
 
-	// config.yamlの読み込み（存在しない場合は作成）
 	config, err = loadOrCreateConfig()
 	if err != nil {
 		exitWithError("Failed to load config: %v", err)
 	}
 
-	// トークンの検証と対話的入力
 	if config.DiscordToken == "" {
 		token, err := promptForDiscordToken()
 		if err != nil {
@@ -129,17 +138,14 @@ func main() {
 		config.DiscordToken = token
 		log.Println("✓ Discord token saved to config.yaml")
 	}
-	// トークンの最初と最後の数文字だけ表示（セキュリティのため）
 	tokenPreview := config.DiscordToken
 	if len(tokenPreview) > 20 {
 		tokenPreview = tokenPreview[:10] + "..." + tokenPreview[len(tokenPreview)-10:]
 	}
 	log.Printf("Using Discord token: %s", tokenPreview)
 
-	// オーディオデバイスの選択
 	selectedDevice := config.AudioDeviceName
 	if selectedDevice == "" {
-		// 設定ファイルに指定がない場合は、対話的に選択
 		device, err := selectAudioDevice()
 		if err != nil {
 			exitWithError("Failed to select audio device: %v", err)
@@ -150,29 +156,32 @@ func main() {
 		log.Printf("Using audio device from config: %s", selectedDevice)
 	}
 
-	// BotStateの初期化
 	botState = &BotState{
-		guildID:         config.GuildID,
 		audioDeviceName: selectedDevice,
-		stopStreaming:   make(chan bool),
+		stopStreaming:   make(chan bool, 1),
 	}
 
-	// Discordセッションの作成
-	session, err = discordgo.New("Bot " + config.DiscordToken)
+	client, err = disgo.New(config.DiscordToken,
+		bot.WithGatewayConfigOpts(gateway.WithIntents(
+			gateway.IntentGuildVoiceStates,
+			gateway.IntentGuilds,
+			gateway.IntentGuildMessages,
+			gateway.IntentMessageContent,
+		)),
+		bot.WithEventListenerFunc(onReady),
+		bot.WithEventListenerFunc(messageCreate),
+		bot.WithVoiceManagerConfigOpts(
+			voice.WithDaveSessionCreateFunc(golibdave.NewSession),
+		),
+	)
 	if err != nil {
-		exitWithError("Failed to create Discord session: %v", err)
+		exitWithError("Failed to create Discord client: %v", err)
 	}
+	defer client.Close(context.Background())
 
-	// Intentの設定
-	session.Identify.Intents = discordgo.IntentsGuildVoiceStates | discordgo.IntentsGuilds | discordgo.IntentsGuildMessages | discordgo.IntentsMessageContent
-
-	// メッセージハンドラの登録
-	session.AddHandler(messageCreate)
-
-	// Discordセッションのオープン
 	log.Println("Connecting to Discord...")
-	if err := session.Open(); err != nil {
-		log.Printf("Failed to open Discord session: %v", err)
+	if err := client.OpenGateway(context.Background()); err != nil {
+		log.Printf("Failed to open Discord gateway: %v", err)
 		log.Println("")
 		log.Println("=== Troubleshooting Authentication Error ===")
 		log.Println("If you see '4004: Authentication failed', check the following:")
@@ -189,56 +198,63 @@ func main() {
 		waitForEnter()
 		os.Exit(1)
 	}
-	defer session.Close()
-
-	// Bot招待リンクを生成して表示
-	if session.State.User != nil {
-		clientID := session.State.User.ID
-		// 必要な権限: Connect (1048576) + Speak (2097152) + View Channels (1024) + Send Messages (2048) + Read Message History (65536) = 3215376
-		inviteURL := fmt.Sprintf("https://discord.com/api/oauth2/authorize?client_id=%s&scope=bot&permissions=3215376", clientID)
-		fmt.Println("")
-		fmt.Println("==========================================")
-		fmt.Println("  Bot Invite Link:")
-		fmt.Printf("  %s\n", inviteURL)
-		fmt.Println("==========================================")
-		fmt.Println("")
-	}
 
 	log.Println("Bot is now running. Mention me with commands!")
 	log.Println("Commands: @Bot join #channel-name, @Bot leave, @Bot status, @Bot help")
 
-	// config.yamlにチャンネルIDが指定されていたら自動接続
-	if config.ChannelID != "" {
-		log.Printf("Auto-connecting to channel %s...", config.ChannelID)
-		if err := joinVoiceChannel(config.GuildID, config.ChannelID); err != nil {
-			log.Printf("Failed to auto-connect: %v", err)
-		}
-	}
-
-	// プログラムの終了を待機（Ctrl+Cで終了）
 	sc := make(chan os.Signal, 1)
 	signal.Notify(sc, syscall.SIGINT, syscall.SIGTERM, os.Interrupt)
 	<-sc
 
 	log.Println("Bot is shutting down...")
-	
-	// 接続中なら切断
-	if botState.voiceConnection != nil {
+
+	if botState.voiceConn != nil {
 		leaveVoiceChannel()
 	}
 }
 
+// onReady handles the Ready event
+func onReady(e *events.Ready) {
+	botUserID = e.User.ID
+	log.Printf("Bot ready as %s (%d)", e.User.Username, e.User.ID)
+
+	inviteURL := fmt.Sprintf("https://discord.com/api/oauth2/authorize?client_id=%s&scope=bot&permissions=3215376", e.Application.ID)
+	fmt.Println("")
+	fmt.Println("==========================================")
+	fmt.Println("  Bot Invite Link:")
+	fmt.Printf("  %s\n", inviteURL)
+	fmt.Println("==========================================")
+	fmt.Println("")
+
+	if config.ChannelID != "" && config.GuildID != "" {
+		guildID, err := snowflake.Parse(config.GuildID)
+		if err != nil {
+			log.Printf("Invalid guild_id in config: %v", err)
+			return
+		}
+		channelID, err := snowflake.Parse(config.ChannelID)
+		if err != nil {
+			log.Printf("Invalid channel_id in config: %v", err)
+			return
+		}
+		log.Printf("Auto-connecting to channel %s...", config.ChannelID)
+		go func() {
+			if err := joinVoiceChannel(guildID, channelID); err != nil {
+				log.Printf("Failed to auto-connect: %v", err)
+			}
+		}()
+	}
+}
+
 // messageCreate handles incoming messages
-func messageCreate(s *discordgo.Session, m *discordgo.MessageCreate) {
-	// Ignore messages from the bot itself
-	if m.Author.ID == s.State.User.ID {
+func messageCreate(e *events.MessageCreate) {
+	if e.Message.Author.Bot {
 		return
 	}
 
-	// Check if the bot is mentioned
 	mentioned := false
-	for _, user := range m.Mentions {
-		if user.ID == s.State.User.ID {
+	for _, user := range e.Message.Mentions {
+		if user.ID == botUserID {
 			mentioned = true
 			break
 		}
@@ -248,130 +264,141 @@ func messageCreate(s *discordgo.Session, m *discordgo.MessageCreate) {
 		return
 	}
 
-	// Remove bot mention from message
-	content := m.Content
-	for _, user := range m.Mentions {
-		if user.ID == s.State.User.ID {
-			content = strings.Replace(content, "<@"+user.ID+">", "", -1)
-			content = strings.Replace(content, "<@!"+user.ID+">", "", -1)
+	content := e.Message.Content
+	for _, user := range e.Message.Mentions {
+		if user.ID == botUserID {
+			content = strings.ReplaceAll(content, "<@"+user.ID.String()+">", "")
+			content = strings.ReplaceAll(content, "<@!"+user.ID.String()+">", "")
 		}
 	}
 	content = strings.TrimSpace(content)
 
-	// Parse command
 	parts := strings.Fields(content)
 	if len(parts) == 0 {
-		s.ChannelMessageSend(m.ChannelID, "コマンドを指定してください！ `@Bot help` でヘルプを表示できます。")
+		sendMsg(e, "コマンドを指定してください！ `@Bot help` でヘルプを表示できます。")
 		return
 	}
 
 	command := strings.ToLower(parts[0])
 
+	// イベントハンドラ内でブロックすると listen goroutine が止まり
+	// VOICE_STATE_UPDATE 等を受信できなくなるため、必ず goroutine で実行する
 	switch command {
 	case "join":
-		handleJoinCommand(s, m, parts[1:])
+		go handleJoinCommand(e, parts[1:])
 	case "leave":
-		handleLeaveCommand(s, m)
+		go handleLeaveCommand(e)
 	case "status":
-		handleStatusCommand(s, m)
+		go handleStatusCommand(e)
 	case "help":
-		handleHelpCommand(s, m)
+		go handleHelpCommand(e)
 	default:
-		s.ChannelMessageSend(m.ChannelID, fmt.Sprintf("不明なコマンド: `%s`\n`@Bot help` でヘルプを表示できます。", command))
+		go sendMsg(e, fmt.Sprintf("不明なコマンド: `%s`\n`@Bot help` でヘルプを表示できます。", command))
 	}
 }
 
+// sendMsg sends a plain text message to the channel where the event occurred
+func sendMsg(e *events.MessageCreate, content string) {
+	_, _ = e.Client().Rest.CreateMessage(e.ChannelID, discord.MessageCreate{Content: content})
+}
+
 // handleJoinCommand handles the join command
-func handleJoinCommand(s *discordgo.Session, m *discordgo.MessageCreate, args []string) {
+func handleJoinCommand(e *events.MessageCreate, args []string) {
 	if len(args) == 0 {
-		s.ChannelMessageSend(m.ChannelID, "チャンネル名またはメンションを指定してください！\n例: `@Bot join #雑談部屋`")
+		sendMsg(e, "チャンネル名またはメンションを指定してください！\n例: `@Bot join #雑談部屋`")
 		return
 	}
 
-	guildID := m.GuildID
-	var channelID string
+	if e.GuildID == nil {
+		sendMsg(e, "このコマンドはサーバーでのみ使用できます。")
+		return
+	}
+
+	guildID := *e.GuildID
+
+	var targetChannelID snowflake.ID
 	var channelName string
 
-	// Check if it's a channel mention
 	if strings.HasPrefix(args[0], "<#") && strings.HasSuffix(args[0], ">") {
-		// Extract channel ID from mention
-		channelID = strings.TrimPrefix(args[0], "<#")
-		channelID = strings.TrimSuffix(channelID, ">")
-	} else {
-		// Search by channel name
-		targetName := strings.Join(args, " ")
-		targetName = strings.TrimPrefix(targetName, "#")
-
-		// Get all channels in the guild
-		channels, err := s.GuildChannels(guildID)
+		idStr := strings.TrimSuffix(strings.TrimPrefix(args[0], "<#"), ">")
+		id, err := snowflake.Parse(idStr)
 		if err != nil {
-			s.ChannelMessageSend(m.ChannelID, fmt.Sprintf("チャンネル一覧の取得に失敗しました: %v", err))
+			sendMsg(e, "チャンネルIDが無効です。")
+			return
+		}
+		targetChannelID = id
+	} else {
+		targetName := strings.TrimPrefix(strings.Join(args, " "), "#")
+
+		channels, err := e.Client().Rest.GetGuildChannels(guildID)
+		if err != nil {
+			sendMsg(e, fmt.Sprintf("チャンネル一覧の取得に失敗しました: %v", err))
 			return
 		}
 
-		// Find matching voice channel
 		for _, ch := range channels {
-			if ch.Type == discordgo.ChannelTypeGuildVoice && strings.EqualFold(ch.Name, targetName) {
-				channelID = ch.ID
-				channelName = ch.Name
+			if ch.Type() == discord.ChannelTypeGuildVoice && strings.EqualFold(ch.Name(), targetName) {
+				targetChannelID = ch.ID()
+				channelName = ch.Name()
 				break
 			}
 		}
 
-		if channelID == "" {
-			s.ChannelMessageSend(m.ChannelID, fmt.Sprintf("ボイスチャンネル `%s` が見つかりませんでした。", targetName))
+		if targetChannelID == 0 {
+			sendMsg(e, fmt.Sprintf("ボイスチャンネル `%s` が見つかりませんでした。", targetName))
 			return
 		}
 	}
 
-	// Get channel info
 	if channelName == "" {
-		ch, err := s.Channel(channelID)
-		if err != nil {
-			s.ChannelMessageSend(m.ChannelID, fmt.Sprintf("チャンネル情報の取得に失敗しました: %v", err))
-			return
+		ch, err := e.Client().Rest.GetChannel(targetChannelID)
+		if err == nil {
+			channelName = ch.Name()
+		} else {
+			channelName = targetChannelID.String()
 		}
-		channelName = ch.Name
 	}
 
-	// Join voice channel
-	if err := joinVoiceChannel(guildID, channelID); err != nil {
-		s.ChannelMessageSend(m.ChannelID, fmt.Sprintf("ボイスチャンネルへの接続に失敗しました: %v", err))
+	if err := joinVoiceChannel(guildID, targetChannelID); err != nil {
+		sendMsg(e, fmt.Sprintf("ボイスチャンネルへの接続に失敗しました: %v", err))
 		return
 	}
 
-	s.ChannelMessageSend(m.ChannelID, fmt.Sprintf("✅ ボイスチャンネル `%s` に接続しました！", channelName))
+	sendMsg(e, fmt.Sprintf("✅ ボイスチャンネル `%s` に接続しました！", channelName))
 }
 
 // handleLeaveCommand handles the leave command
-func handleLeaveCommand(s *discordgo.Session, m *discordgo.MessageCreate) {
+func handleLeaveCommand(e *events.MessageCreate) {
 	botState.RLock()
-	connected := botState.voiceConnection != nil
+	connected := botState.voiceConn != nil
 	botState.RUnlock()
 
 	if !connected {
-		s.ChannelMessageSend(m.ChannelID, "現在、どのボイスチャンネルにも接続していません。")
+		sendMsg(e, "現在、どのボイスチャンネルにも接続していません。")
 		return
 	}
 
 	leaveVoiceChannel()
-	s.ChannelMessageSend(m.ChannelID, "✅ ボイスチャンネルから退出しました。")
+	sendMsg(e, "✅ ボイスチャンネルから退出しました。")
 }
 
 // handleStatusCommand handles the status command
-func handleStatusCommand(s *discordgo.Session, m *discordgo.MessageCreate) {
+func handleStatusCommand(e *events.MessageCreate) {
 	botState.RLock()
-	defer botState.RUnlock()
+	voiceConn := botState.voiceConn
+	channelID := botState.channelID
+	isStreaming := botState.isStreaming
+	audioDeviceName := botState.audioDeviceName
+	botState.RUnlock()
 
-	if botState.voiceConnection == nil {
-		s.ChannelMessageSend(m.ChannelID, "📊 **Status**: ボイスチャンネルに接続していません")
+	if voiceConn == nil {
+		sendMsg(e, "📊 **Status**: ボイスチャンネルに接続していません")
 		return
 	}
 
-	ch, err := s.Channel(botState.channelID)
-	channelName := botState.channelID
-	if err == nil {
-		channelName = ch.Name
+	channelName := channelID.String()
+	if ch, err := e.Client().Rest.GetChannel(channelID); err == nil {
+		channelName = ch.Name()
 	}
 
 	status := fmt.Sprintf("📊 **Status**\n"+
@@ -379,14 +406,14 @@ func handleStatusCommand(s *discordgo.Session, m *discordgo.MessageCreate) {
 		"ストリーミング: %v\n"+
 		"オーディオデバイス: `%s`",
 		channelName,
-		botState.isStreaming,
-		botState.audioDeviceName)
+		isStreaming,
+		audioDeviceName)
 
-	s.ChannelMessageSend(m.ChannelID, status)
+	sendMsg(e, status)
 }
 
 // handleHelpCommand handles the help command
-func handleHelpCommand(s *discordgo.Session, m *discordgo.MessageCreate) {
+func handleHelpCommand(e *events.MessageCreate) {
 	helpText := fmt.Sprintf("**%s - Commands**\n\n", GetVersionString()) +
 		"`@Bot join #チャンネル名` - 指定したボイスチャンネルに接続します\n" +
 		"`@Bot join チャンネル名` - チャンネル名で検索して接続します\n" +
@@ -394,189 +421,238 @@ func handleHelpCommand(s *discordgo.Session, m *discordgo.MessageCreate) {
 		"`@Bot status` - 現在の接続状態を表示します\n" +
 		"`@Bot help` - このヘルプを表示します"
 
-	s.ChannelMessageSend(m.ChannelID, helpText)
+	sendMsg(e, helpText)
+}
+
+// stopStreaming sends a non-blocking stop signal to the streaming goroutine
+func signalStopStreaming() {
+	select {
+	case botState.stopStreaming <- true:
+	default:
+	}
 }
 
 // joinVoiceChannel joins a voice channel and starts streaming
-func joinVoiceChannel(guildID, channelID string) error {
+func joinVoiceChannel(guildID, channelID snowflake.ID) error {
 	botState.Lock()
 	defer botState.Unlock()
 
-	// If already connected, disconnect first
-	if botState.voiceConnection != nil {
+	botState.manualDisconnect = false
+
+	if botState.voiceConn != nil {
 		log.Println("Already connected, disconnecting first...")
-		botState.voiceConnection.Disconnect()
 		if botState.isStreaming {
-			botState.stopStreaming <- true
 			botState.isStreaming = false
+			signalStopStreaming()
 		}
+		oldConn := botState.voiceConn
+		botState.voiceConn = nil
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		oldConn.Close(ctx)
+		cancel()
 	}
 
-	// Join voice channel
-	vc, err := session.ChannelVoiceJoin(guildID, channelID, false, true)
-	if err != nil {
-		return fmt.Errorf("failed to join voice channel: %v", err)
+	conn := client.VoiceManager.CreateConn(guildID)
+
+	// 音声ゲートウェイイベントを詳細ログ出力（接続断の診断用）
+	conn.SetEventHandlerFunc(func(gw voice.Gateway, op voice.Opcode, seq int, data voice.GatewayMessageData) {
+		if op == voice.OpcodeHeartbeatACK {
+			return
+		}
+		log.Printf("[VoiceGW] op=%d seq=%d type=%T", op, seq, data)
+	})
+
+	log.Printf("Sending VoiceStateUpdate to join guild=%d channel=%d", guildID, channelID)
+	// タイムアウトを30秒に設定（Discord の応答が10秒を超えるケースがある）
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := conn.Open(ctx, channelID, false, false); err != nil {
+		// タイムアウト等で失敗した場合、VoiceManager から Conn を削除する。
+		// conn.Close() は leave VoiceStateUpdate を Discord に送ってしまい、
+		// join→leave→join の連鎖で Discord 側の処理渋滞を悪化させるため使わない。
+		log.Printf("conn.Open failed (%v), removing conn from VoiceManager without leave", err)
+		client.VoiceManager.RemoveConn(guildID)
+		return fmt.Errorf("failed to join voice channel: %w", err)
 	}
 
-	botState.voiceConnection = vc
+	botState.voiceConn = conn
 	botState.channelID = channelID
 	botState.guildID = guildID
-
-	// Wait for connection to be ready
-	log.Println("Waiting for voice connection to be ready...")
-	timeout := time.After(10 * time.Second)
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-
-	ready := false
-	for !ready {
-		select {
-		case <-timeout:
-			log.Println("Warning: Timeout waiting for voice connection to be ready, proceeding anyway...")
-			ready = true
-		case <-ticker.C:
-			if vc.Ready {
-				ready = true
-				log.Println("Voice connection is ready!")
-			}
-		}
-	}
-
-	// Start streaming
 	botState.isStreaming = true
+
 	go func() {
-		if err := streamSystemAudio(vc, botState.audioDeviceName); err != nil {
-			log.Printf("Failed to stream system audio: %v", err)
-			botState.Lock()
-			botState.isStreaming = false
-			botState.Unlock()
+		if err := streamSystemAudio(conn, botState.audioDeviceName); err != nil {
+			log.Printf("Streaming stopped with error: %v", err)
 		}
+		botState.Lock()
+		botState.isStreaming = false
+		botState.Unlock()
 	}()
 
-	log.Printf("Successfully connected to voice channel: %s", channelID)
+	go monitorVoiceConnection(guildID, channelID)
+
+	log.Printf("Successfully connected to voice channel: %d", channelID)
 	return nil
 }
 
 // leaveVoiceChannel disconnects from the current voice channel
 func leaveVoiceChannel() {
 	botState.Lock()
-	defer botState.Unlock()
 
-	if botState.voiceConnection == nil {
+	if botState.voiceConn == nil {
+		botState.Unlock()
 		return
 	}
 
 	log.Println("Disconnecting from voice channel...")
 
-	// Stop streaming
+	botState.manualDisconnect = true
+
 	if botState.isStreaming {
-		botState.stopStreaming <- true
 		botState.isStreaming = false
+		signalStopStreaming()
 	}
 
-	// Disconnect
-	botState.voiceConnection.Disconnect()
-	botState.voiceConnection = nil
-	botState.channelID = ""
+	conn := botState.voiceConn
+	botState.voiceConn = nil
+	botState.channelID = 0
+	botState.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn.Close(ctx)
 
 	log.Println("Disconnected from voice channel")
 }
 
-// playBeep generates and plays a simple beep sound
-func playBeep(v *discordgo.VoiceConnection) error {
-	// VoiceConnectionがReadyであることを再確認
-	if !v.Ready {
-		return fmt.Errorf("voice connection is not ready")
-	}
+// monitorVoiceConnection monitors the voice connection and reconnects on disconnection
+func monitorVoiceConnection(guildID, channelID snowflake.ID) {
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
 
-	// Opusエンコーダーの作成
-	// 48kHz, 2チャンネル（ステレオ）
-	const (
-		sampleRate = 48000
-		channels   = 2
-		frameSize  = 960 // 20msのフレーム
-		frequency  = 440 // A4の音（ラの音）
-		duration   = 1.0 // 1秒間
-	)
+	for {
+		<-ticker.C
 
-	encoder, err := gopus.NewEncoder(sampleRate, channels, gopus.Audio)
-	if err != nil {
-		return fmt.Errorf("failed to create opus encoder: %v", err)
-	}
+		botState.RLock()
+		if botState.manualDisconnect || botState.voiceConn == nil {
+			botState.RUnlock()
+			log.Println("Voice connection monitor stopped (manual disconnect or no connection)")
+			return
+		}
+		botState.RUnlock()
 
-	// ビープ音の生成とエンコード
-	totalSamples := int(sampleRate * duration)
-	pcm := make([]int16, frameSize*channels)
+		conn := client.VoiceManager.GetConn(guildID)
+		if conn != nil && conn.ChannelID() != nil {
+			continue
+		}
 
-	// Speaking状態を設定
-	if err := v.Speaking(true); err != nil {
-		return fmt.Errorf("failed to set speaking state: %v", err)
-	}
-	defer v.Speaking(false)
+		log.Println("Voice connection lost (DAVE/WebSocket disconnected), attempting to reconnect...")
 
-	// 少し待機してOpusSendチャンネルが準備完了するのを待つ
-	time.Sleep(100 * time.Millisecond)
+		botState.Lock()
+		if botState.isStreaming {
+			botState.isStreaming = false
+			signalStopStreaming()
+		}
+		botState.voiceConn = nil
+		botState.Unlock()
 
-	// フレームごとの送信タイミングを管理
-	frameDuration := time.Duration(frameSize) * time.Second / time.Duration(sampleRate)
-
-	for sample := 0; sample < totalSamples; sample += frameSize {
-		start := time.Now()
-
-		// PCMデータの生成（サイン波）
-		for i := 0; i < frameSize; i++ {
-			if sample+i >= totalSamples {
-				break
+		for i := range 3 {
+			botState.RLock()
+			abort := botState.manualDisconnect
+			botState.RUnlock()
+			if abort {
+				return
 			}
-			// サイン波を生成（440Hz）
-			value := math.Sin(2.0 * math.Pi * frequency * float64(sample+i) / float64(sampleRate))
-			// 振幅を調整（音量を小さめに）
-			pcmValue := int16(value * 0.3 * 32767)
 
-			// ステレオなので両チャンネルに同じ値を設定
-			pcm[i*channels] = pcmValue
-			pcm[i*channels+1] = pcmValue
+			waitTime := time.Duration(2*(i+1)) * time.Second
+			log.Printf("Waiting %v before reconnection attempt %d/3...", waitTime, i+1)
+			time.Sleep(waitTime)
+
+			if err := reconnectVoiceChannel(guildID, channelID); err == nil {
+				log.Println("Successfully reconnected and resumed streaming!")
+				return
+			} else {
+				log.Printf("Reconnection attempt %d/3 failed: %v", i+1, err)
+			}
 		}
 
-		// OpusにエンコードしてVoiceConnectionに送信
-		// gopusは[]int16を直接受け取る
-		opusData, err := encoder.Encode(pcm, frameSize, 1000)
-		if err != nil {
-			return fmt.Errorf("failed to encode: %v", err)
-		}
+		log.Printf("Failed to reconnect after 3 attempts, giving up.")
+		return
+	}
+}
 
-		v.OpusSend <- opusData
+// reconnectVoiceChannel reconnects without spawning a new monitor goroutine
+func reconnectVoiceChannel(guildID, channelID snowflake.ID) error {
+	botState.Lock()
+	defer botState.Unlock()
 
-		// 次のフレームまで適切な時間待機（20ms）
-		elapsed := time.Since(start)
-		if elapsed < frameDuration {
-			time.Sleep(frameDuration - elapsed)
-		}
+	if botState.manualDisconnect {
+		return fmt.Errorf("manual disconnect flag is set, aborting reconnection")
 	}
 
+	if botState.voiceConn != nil {
+		if botState.isStreaming {
+			botState.isStreaming = false
+			signalStopStreaming()
+		}
+		oldConn := botState.voiceConn
+		botState.voiceConn = nil
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		oldConn.Close(ctx)
+		cancel()
+	}
+
+	conn := client.VoiceManager.CreateConn(guildID)
+
+	conn.SetEventHandlerFunc(func(gw voice.Gateway, op voice.Opcode, seq int, data voice.GatewayMessageData) {
+		if op == voice.OpcodeHeartbeatACK {
+			return
+		}
+		log.Printf("[VoiceGW/reconnect] op=%d seq=%d type=%T", op, seq, data)
+	})
+
+	log.Printf("Sending VoiceStateUpdate to reconnect guild=%d channel=%d", guildID, channelID)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := conn.Open(ctx, channelID, false, false); err != nil {
+		log.Printf("reconnect conn.Open failed (%v), removing conn from VoiceManager without leave", err)
+		client.VoiceManager.RemoveConn(guildID)
+		return fmt.Errorf("failed to join voice channel: %w", err)
+	}
+
+	botState.voiceConn = conn
+	botState.channelID = channelID
+	botState.guildID = guildID
+	botState.isStreaming = true
+
+	go func() {
+		if err := streamSystemAudio(conn, botState.audioDeviceName); err != nil {
+			log.Printf("Streaming stopped with error: %v", err)
+		}
+		botState.Lock()
+		botState.isStreaming = false
+		botState.Unlock()
+	}()
+
+	go monitorVoiceConnection(guildID, channelID)
+
+	log.Printf("Successfully reconnected to voice channel: %d", channelID)
 	return nil
 }
 
 // streamSystemAudio captures system audio (loopback) and streams it to Discord
-func streamSystemAudio(v *discordgo.VoiceConnection, deviceName string) error {
-	// VoiceConnectionがReadyであることを確認
-	if !v.Ready {
-		return fmt.Errorf("voice connection is not ready")
-	}
-
+func streamSystemAudio(conn voice.Conn, deviceName string) error {
 	const (
 		sampleRate = 48000
 		channels   = 2
 		frameSize  = 960 // 20ms at 48kHz
 	)
 
-	// Opusエンコーダーの作成
 	encoder, err := gopus.NewEncoder(sampleRate, channels, gopus.Audio)
 	if err != nil {
 		return fmt.Errorf("failed to create opus encoder: %v", err)
 	}
 
-	// malgoコンテキストの初期化
 	ctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, nil)
 	if err != nil {
 		return fmt.Errorf("failed to initialize malgo context: %v", err)
@@ -586,26 +662,20 @@ func streamSystemAudio(v *discordgo.VoiceConnection, deviceName string) error {
 		ctx.Free()
 	}()
 
-	// デバイスコンフィグの設定
 	deviceConfig := malgo.DefaultDeviceConfig(malgo.Loopback)
 	deviceConfig.Capture.Format = malgo.FormatS16
 	deviceConfig.Capture.Channels = uint32(channels)
 	deviceConfig.SampleRate = uint32(sampleRate)
 	deviceConfig.Alsa.NoMMap = 1
-	
-	// 低遅延設定：バッファサイズを小さくする
-	// frameSize (960 samples = 20ms) と同じサイズに設定
 	deviceConfig.PeriodSizeInFrames = uint32(frameSize)
-	
-	// バッファの数を設定（デフォルト値: 4）
+
 	bufferPeriods := config.AudioBufferPeriods
 	if bufferPeriods == 0 {
-		bufferPeriods = 4 // デフォルト値
+		bufferPeriods = 4
 	}
 	deviceConfig.Periods = uint32(bufferPeriods)
 	log.Printf("Audio buffer periods: %d (latency: ~%dms)", bufferPeriods, bufferPeriods*20)
 
-	// デバイス名が指定されている場合、そのデバイスを探す
 	if deviceName != "" {
 		deviceInfo, err := findDeviceByName(ctx, deviceName)
 		if err != nil {
@@ -617,54 +687,97 @@ func streamSystemAudio(v *discordgo.VoiceConnection, deviceName string) error {
 		log.Println("Using default loopback device")
 	}
 
-	// オーディオバッファ（PCMデータを蓄積）
 	pcmBuffer := make([]int16, 0, frameSize*channels*2)
+	conversionBuffer := make([]int16, frameSize*channels*2)
+	pcmFrameChan := make(chan []int16, 5)
 
-	// Speaking状態を設定
-	if err := v.Speaking(true); err != nil {
-		return fmt.Errorf("failed to set speaking state: %v", err)
-	}
-	defer v.Speaking(false)
+	encodeCtx, encodeCancel := context.WithCancel(context.Background())
+	defer encodeCancel()
 
-	log.Println("Starting system audio capture (loopback mode)...")
+	encodeDone := make(chan struct{})
+	go func() {
+		defer close(encodeDone)
+		for {
+			select {
+			case <-encodeCtx.Done():
+				return
+			case frame := <-pcmFrameChan:
+				if conn.ChannelID() == nil {
+					log.Println("Voice connection lost, stopping encoder goroutine")
+					signalStopStreaming()
+					return
+				}
 
-	// データコールバック：音声データが取得されるたびに呼ばれる
-	var captureCallbacks = malgo.DeviceCallbacks{
-		Data: func(pOutputSample, pInputSamples []byte, framecount uint32) {
-			// バイト列をint16スライスに変換
-			samples := make([]int16, len(pInputSamples)/2)
-			for i := 0; i < len(samples); i++ {
-				samples[i] = int16(pInputSamples[i*2]) | int16(pInputSamples[i*2+1])<<8
-			}
+				bufferLen := len(pcmFrameChan)
+				if bufferLen > 3 {
+					skippedFrames := 0
+					for len(pcmFrameChan) > 1 {
+						<-pcmFrameChan
+						skippedFrames++
+					}
+					if skippedFrames > 0 {
+						log.Printf("Latency recovery: skipped %d old frames (buffer was %d)", skippedFrames, bufferLen)
+					}
+					select {
+					case frame = <-pcmFrameChan:
+					default:
+					}
+				}
 
-			// バッファに追加
-			pcmBuffer = append(pcmBuffer, samples...)
-
-			// バッファが1フレーム分以上溜まったら送信
-			for len(pcmBuffer) >= frameSize*channels {
-				// 1フレーム分を取り出す
-				frame := pcmBuffer[:frameSize*channels]
-				pcmBuffer = pcmBuffer[frameSize*channels:]
-
-				// Opusエンコード
 				opusData, err := encoder.Encode(frame, frameSize, 1000)
 				if err != nil {
 					log.Printf("Failed to encode audio: %v", err)
 					continue
 				}
 
-				// Discordに送信（ノンブロッキング）
+				if _, err := conn.UDP().Write(opusData); err != nil {
+					log.Printf("UDP write failed (voice connection likely lost): %v", err)
+					signalStopStreaming()
+					return
+				}
+			}
+		}
+	}()
+
+	speakCtx, speakCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer speakCancel()
+	if err := conn.SetSpeaking(speakCtx, voice.SpeakingFlagMicrophone); err != nil {
+		return fmt.Errorf("failed to set speaking state: %v", err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stopCancel()
+		_ = conn.SetSpeaking(stopCtx, voice.SpeakingFlagNone)
+	}()
+
+	log.Println("Starting system audio capture (loopback mode)...")
+
+	var captureCallbacks = malgo.DeviceCallbacks{
+		Data: func(pOutputSample, pInputSamples []byte, framecount uint32) {
+			sampleCount := len(pInputSamples) / 2
+			if sampleCount > len(conversionBuffer) {
+				conversionBuffer = make([]int16, sampleCount)
+			}
+
+			for i := 0; i < sampleCount; i++ {
+				conversionBuffer[i] = int16(pInputSamples[i*2]) | int16(pInputSamples[i*2+1])<<8
+			}
+
+			pcmBuffer = append(pcmBuffer, conversionBuffer[:sampleCount]...)
+
+			for len(pcmBuffer) >= frameSize*channels {
+				frameCopy := make([]int16, frameSize*channels)
+				copy(frameCopy, pcmBuffer[:frameSize*channels])
+				pcmBuffer = pcmBuffer[frameSize*channels:]
+
 				select {
-				case v.OpusSend <- opusData:
+				case pcmFrameChan <- frameCopy:
 				default:
-					// チャンネルがいっぱいの場合はスキップ
-					log.Println("Warning: OpusSend channel full, skipping frame")
 				}
 			}
 		},
 	}
 
-	// デバイスの初期化と開始
 	device, err := malgo.InitDevice(ctx.Context, deviceConfig, captureCallbacks)
 	if err != nil {
 		return fmt.Errorf("failed to initialize capture device: %v", err)
@@ -677,20 +790,19 @@ func streamSystemAudio(v *discordgo.VoiceConnection, deviceName string) error {
 
 	log.Println("System audio streaming started!")
 
-	// ストリーミング停止シグナルを待機
 	<-botState.stopStreaming
-	
-	// デバイスの停止とクリーンアップ
+
+	encodeCancel()
 	device.Stop()
 	device.Uninit()
-	
+	<-encodeDone
+
 	log.Println("System audio streaming stopped.")
 	return nil
 }
 
 // selectAudioDevice displays available audio devices and lets the user select one
 func selectAudioDevice() (string, error) {
-	// malgoコンテキストの初期化
 	ctx, err := malgo.InitContext(nil, malgo.ContextConfig{}, nil)
 	if err != nil {
 		return "", fmt.Errorf("failed to initialize malgo context: %v", err)
@@ -700,7 +812,6 @@ func selectAudioDevice() (string, error) {
 		ctx.Free()
 	}()
 
-	// 再生デバイス（ループバックに使用可能）の取得
 	infos, err := ctx.Devices(malgo.Playback)
 	if err != nil {
 		return "", fmt.Errorf("failed to get playback devices: %v", err)
@@ -710,7 +821,6 @@ func selectAudioDevice() (string, error) {
 		return "", fmt.Errorf("no playback devices found")
 	}
 
-	// デバイス一覧を表示
 	fmt.Println("\n=== Select Audio Device ===")
 	fmt.Println("Available audio devices for loopback capture:")
 	fmt.Println()
@@ -726,30 +836,25 @@ func selectAudioDevice() (string, error) {
 	fmt.Println()
 	fmt.Print("Enter device number: ")
 
-	// ユーザー入力を読み取る
 	reader := bufio.NewReader(os.Stdin)
 	input, err := reader.ReadString('\n')
 	if err != nil {
 		return "", fmt.Errorf("failed to read input: %v", err)
 	}
 
-	// 入力をトリムして数値に変換
 	input = strings.TrimSpace(input)
 	selection, err := strconv.Atoi(input)
 	if err != nil {
 		return "", fmt.Errorf("invalid input: please enter a number")
 	}
 
-	// 選択範囲チェック
 	if selection < 1 || selection > len(infos) {
 		return "", fmt.Errorf("invalid selection: please enter a number between 1 and %d", len(infos))
 	}
 
-	// 選択されたデバイスの名前を返す
 	selectedDevice := infos[selection-1].Name()
 	fmt.Printf("\n✓ Selected: %s\n", selectedDevice)
 
-	// デフォルトとして保存するか確認
 	fmt.Print("\nSave this device as default in config.yaml? (y/n): ")
 	saveInput, err := reader.ReadString('\n')
 	if err != nil {
@@ -774,51 +879,31 @@ func selectAudioDevice() (string, error) {
 
 // saveDeviceToConfig saves the selected audio device to config.yaml
 func saveDeviceToConfig(deviceName string) error {
-	// config.yamlを読み込む
 	data, err := os.ReadFile("config.yaml")
 	if err != nil {
-		return fmt.Errorf("failed to read config.yaml: %v", err)
+		return fmt.Errorf("failed to read config.yaml: %w", err)
 	}
 
 	lines := strings.Split(string(data), "\n")
 	updated := false
-	inAudioSection := false
 
-	// 既存の audio_device_name を探して更新、またはコメントアウトされている行を置き換え
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
-
-		// オーディオデバイスセクションを検出
-		if strings.Contains(trimmed, "オーディオデバイスの設定") || 
-		   strings.Contains(trimmed, "Audio Device Settings") {
-			inAudioSection = true
-			continue
-		}
-
-		// 別のセクションに入ったらフラグをオフ
-		if inAudioSection && strings.HasPrefix(trimmed, "#") && 
-		   (strings.Contains(trimmed, "デバイス一覧") || strings.Contains(trimmed, "Device List")) {
-			inAudioSection = false
-		}
-
-		// audio_device_name の行を見つけた場合
-		if strings.HasPrefix(trimmed, "audio_device_name:") || 
-		   strings.HasPrefix(trimmed, "# audio_device_name:") {
+		if strings.HasPrefix(trimmed, "audio_device_name:") ||
+			strings.HasPrefix(trimmed, "# audio_device_name:") {
 			lines[i] = fmt.Sprintf("audio_device_name: \"%s\"", deviceName)
 			updated = true
 			break
 		}
 	}
 
-	// audio_device_name が見つからなかった場合は、ファイルの最後に追加
 	if !updated {
 		lines = append(lines, fmt.Sprintf("audio_device_name: \"%s\"", deviceName))
 	}
 
-	// ファイルに書き込む
 	output := strings.Join(lines, "\n")
 	if err := os.WriteFile("config.yaml", []byte(output), 0644); err != nil {
-		return fmt.Errorf("failed to write config.yaml: %v", err)
+		return fmt.Errorf("failed to write config.yaml: %w", err)
 	}
 
 	return nil
@@ -826,7 +911,6 @@ func saveDeviceToConfig(deviceName string) error {
 
 // findDeviceByName finds a device by its name
 func findDeviceByName(ctx *malgo.AllocatedContext, deviceName string) (*malgo.DeviceInfo, error) {
-	// 再生デバイスから検索
 	infos, err := ctx.Devices(malgo.Playback)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get devices: %v", err)
@@ -858,27 +942,24 @@ func exitWithError(format string, args ...interface{}) {
 
 // loadOrCreateConfig loads config.yaml or creates it if it doesn't exist
 func loadOrCreateConfig() (*Config, error) {
-	// config.yamlが存在するか確認
 	if _, err := os.Stat("config.yaml"); os.IsNotExist(err) {
-		// 存在しない場合は、テンプレートから作成
 		log.Println("config.yaml not found. Creating a new one...")
 		if err := createDefaultConfig(); err != nil {
-			return nil, fmt.Errorf("failed to create config.yaml: %v", err)
+			return nil, fmt.Errorf("failed to create config.yaml: %w", err)
 		}
 		log.Println("✓ Created config.yaml")
 	}
 
-	// config.yamlを読み込む
 	configFile, err := os.Open("config.yaml")
 	if err != nil {
-		return nil, fmt.Errorf("failed to open config.yaml: %v", err)
+		return nil, fmt.Errorf("failed to open config.yaml: %w", err)
 	}
 	defer configFile.Close()
 
 	cfg := &Config{}
 	decoder := yaml.NewDecoder(configFile)
 	if err := decoder.Decode(cfg); err != nil {
-		return nil, fmt.Errorf("failed to parse config.yaml: %v", err)
+		return nil, fmt.Errorf("failed to parse config.yaml: %w", err)
 	}
 
 	return cfg, nil
@@ -921,7 +1002,7 @@ audio_buffer_periods: 0
 `
 
 	if err := os.WriteFile("config.yaml", []byte(defaultConfig), 0644); err != nil {
-		return fmt.Errorf("failed to write config.yaml: %v", err)
+		return fmt.Errorf("failed to write config.yaml: %w", err)
 	}
 
 	return nil
@@ -952,9 +1033,8 @@ func promptForDiscordToken() (string, error) {
 		return "", fmt.Errorf("token cannot be empty")
 	}
 
-	// トークンをconfig.yamlに保存
 	if err := saveTokenToConfig(token); err != nil {
-		return "", fmt.Errorf("failed to save token to config: %v", err)
+		return "", fmt.Errorf("failed to save token to config: %w", err)
 	}
 
 	return token, nil
@@ -962,15 +1042,13 @@ func promptForDiscordToken() (string, error) {
 
 // saveTokenToConfig saves the Discord token to config.yaml
 func saveTokenToConfig(token string) error {
-	// config.yamlを読み込む
 	data, err := os.ReadFile("config.yaml")
 	if err != nil {
-		return fmt.Errorf("failed to read config.yaml: %v", err)
+		return fmt.Errorf("failed to read config.yaml: %w", err)
 	}
 
 	lines := strings.Split(string(data), "\n")
 
-	// discord_token の行を探して更新
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "discord_token:") {
@@ -979,10 +1057,9 @@ func saveTokenToConfig(token string) error {
 		}
 	}
 
-	// ファイルに書き込む
 	output := strings.Join(lines, "\n")
 	if err := os.WriteFile("config.yaml", []byte(output), 0644); err != nil {
-		return fmt.Errorf("failed to write config.yaml: %v", err)
+		return fmt.Errorf("failed to write config.yaml: %w", err)
 	}
 
 	return nil
