@@ -161,6 +161,10 @@ func main() {
 		stopStreaming:   make(chan bool, 1),
 	}
 
+	// libdave が正常にロードされているか確認（0 なら DAVE 無効 → 4022 の原因になる）
+	daveVersionCheck := golibdave.NewSession(slog.Default(), "version-check", nil)
+	log.Printf("libdave MaxSupportedProtocolVersion: %d", daveVersionCheck.MaxSupportedProtocolVersion())
+
 	client, err = disgo.New(config.DiscordToken,
 		bot.WithGatewayConfigOpts(gateway.WithIntents(
 			gateway.IntentGuildVoiceStates,
@@ -172,6 +176,16 @@ func main() {
 		bot.WithEventListenerFunc(messageCreate),
 		bot.WithVoiceManagerConfigOpts(
 			voice.WithDaveSessionCreateFunc(golibdave.NewSession),
+			// AutoReconnect を無効化し、再接続ロジックを一本化する。
+			// disgo v0.19.2 は 4022 (ボイスサーバー移行) をクローズコードマップに持たないため
+			// Unknown (Reconnect: true) にフォールバックし、旧セッションへの再接続を試み続ける。
+			// これが monitorVoiceConnection と競合して二重ストームを引き起こすため、
+			// disgo 側の自動再接続を切り、monitorVoiceConnection に一本化する。
+			voice.WithConnConfigOpts(
+				voice.WithConnGatewayConfigOpts(
+					voice.WithGatewayAutoReconnect(false),
+				),
+			),
 		),
 	)
 	if err != nil {
@@ -424,6 +438,31 @@ func handleHelpCommand(e *events.MessageCreate) {
 	sendMsg(e, helpText)
 }
 
+// makeVoiceGWLogger returns a voice gateway event handler that logs all DAVE-related events in detail.
+func makeVoiceGWLogger(prefix string) voice.EventHandlerFunc {
+	return func(gw voice.Gateway, op voice.Opcode, seq int, data voice.GatewayMessageData) {
+		if op == voice.OpcodeHeartbeatACK {
+			return
+		}
+		log.Printf("%s op=%d seq=%d type=%T", prefix, op, seq, data)
+
+		switch d := data.(type) {
+		case voice.GatewayMessageDataSessionDescription:
+			log.Printf("[DAVE] SessionDescription.DaveProtocolVersion=%d (0=disabled, >0=enabled)", d.DaveProtocolVersion)
+		case voice.GatewayMessageDataDaveProtocolExecuteTransition:
+			log.Printf("[DAVE] ExecuteTransition: DAVE E2EE is now active (transitionID=%d)", d.TransitionID)
+		case voice.GatewayMessageDataDaveMLSAnnounceCommitTransition:
+			log.Printf("[DAVE] AnnounceCommitTransition: new MLS commit received (transitionID=%d, commit_size=%d bytes)", d.TransitionID, len(d.CommitMessage))
+		case voice.GatewayMessageDataDaveMLSWelcome:
+			log.Printf("[DAVE] MLSWelcome: Welcome message received (transitionID=%d, welcome_size=%d bytes)", d.TransitionID, len(d.WelcomeMessage))
+		case voice.GatewayMessageDataDaveMLSExternalSenderPackage:
+			log.Printf("[DAVE] ExternalSenderPackage: received (%d bytes)", len(d))
+		case voice.GatewayMessageDataDaveProtocolPrepareTransition:
+			log.Printf("[DAVE] PrepareTransition: protocolVersion=%d transitionID=%d", d.ProtocolVersion, d.TransitionID)
+		}
+	}
+}
+
 // stopStreaming sends a non-blocking stop signal to the streaming goroutine
 func signalStopStreaming() {
 	select {
@@ -455,12 +494,7 @@ func joinVoiceChannel(guildID, channelID snowflake.ID) error {
 	conn := client.VoiceManager.CreateConn(guildID)
 
 	// 音声ゲートウェイイベントを詳細ログ出力（接続断の診断用）
-	conn.SetEventHandlerFunc(func(gw voice.Gateway, op voice.Opcode, seq int, data voice.GatewayMessageData) {
-		if op == voice.OpcodeHeartbeatACK {
-			return
-		}
-		log.Printf("[VoiceGW] op=%d seq=%d type=%T", op, seq, data)
-	})
+	conn.SetEventHandlerFunc(makeVoiceGWLogger("[VoiceGW]"))
 
 	log.Printf("Sending VoiceStateUpdate to join guild=%d channel=%d", guildID, channelID)
 	// タイムアウトを30秒に設定（Discord の応答が10秒を超えるケースがある）
@@ -546,7 +580,13 @@ func monitorVoiceConnection(guildID, channelID snowflake.ID) {
 			continue
 		}
 
-		log.Println("Voice connection lost (DAVE/WebSocket disconnected), attempting to reconnect...")
+		// disgo の closeHandlerFunc が先に conn を VoiceManager から除去した場合（AutoReconnect=false）と、
+		// ChannelID が nil になった場合（VOICE_STATE_UPDATE nil 受信）の両方を検知する。
+		if conn == nil {
+			log.Println("Voice connection removed by disgo (e.g. close code 4022 voice server change), will rejoin...")
+		} else {
+			log.Println("Voice connection lost (ChannelID became nil), attempting to reconnect...")
+		}
 
 		botState.Lock()
 		if botState.isStreaming {
@@ -564,7 +604,9 @@ func monitorVoiceConnection(guildID, channelID snowflake.ID) {
 				return
 			}
 
-			waitTime := time.Duration(2*(i+1)) * time.Second
+			// 4022 (DAVE ハンドシェイクタイムアウト) 後に Discord の MLS グループが
+			// 安定するまで十分な時間を確保する。短すぎると再接続時も同じタイムアウトが繰り返される。
+			waitTime := time.Duration(10*(i+1)) * time.Second
 			log.Printf("Waiting %v before reconnection attempt %d/3...", waitTime, i+1)
 			time.Sleep(waitTime)
 
@@ -604,12 +646,7 @@ func reconnectVoiceChannel(guildID, channelID snowflake.ID) error {
 
 	conn := client.VoiceManager.CreateConn(guildID)
 
-	conn.SetEventHandlerFunc(func(gw voice.Gateway, op voice.Opcode, seq int, data voice.GatewayMessageData) {
-		if op == voice.OpcodeHeartbeatACK {
-			return
-		}
-		log.Printf("[VoiceGW/reconnect] op=%d seq=%d type=%T", op, seq, data)
-	})
+	conn.SetEventHandlerFunc(makeVoiceGWLogger("[VoiceGW/reconnect]"))
 
 	log.Printf("Sending VoiceStateUpdate to reconnect guild=%d channel=%d", guildID, channelID)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

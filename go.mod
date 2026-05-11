@@ -22,3 +22,10 @@ require (
 	golang.org/x/crypto v0.48.0 // indirect
 	golang.org/x/sys v0.41.0 // indirect
 )
+
+// PR#5 patch: fix nil key ratchet race condition during DAVE epoch transitions
+// https://github.com/disgoorg/godave/pull/5
+replace (
+	github.com/disgoorg/godave/golibdave v0.1.0 => ./vendor_patch/golibdave
+	github.com/disgoorg/godave/libdave v0.1.0 => ./vendor_patch/libdave
+)

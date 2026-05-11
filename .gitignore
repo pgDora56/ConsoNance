@@ -1,5 +1,6 @@
 # Config file with sensitive information
-config.yaml
+config.yaml*
+!config.yaml.example
 
 # Build artifacts
 *.exe
@@ -22,6 +23,8 @@ go.work
 # IDE specific files
 .vscode/
 .idea/
+.cursor/
+.cursor/plans/
 *.swp
 *.swo
 *~

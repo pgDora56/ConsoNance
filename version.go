@@ -4,7 +4,7 @@ import "fmt"
 
 const (
 	// Version is the current version of ConsoNance
-	Version = "26.03.0"
+	Version = "26.03.5"
 	
 	// AppName is the application name
 	AppName = "ConsoNance"
