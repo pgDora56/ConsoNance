@@ -6,61 +6,89 @@ Audio Stream Bot for Discord
 
 ## Overview
 
-WIP
+Discord のボイスチャンネルにシステム音声（ループバック）をストリーミングする Bot。
+
+2026年3月1日より Discord が全ボイス接続に DAVE (E2EE/MLS) プロトコルを強制したため、
+v26.03.0 以降は `disgoorg/disgo v0.19.2` + `libdave.dll` を使用する。
 
 ## Prerequisites
 
-- Go 1.16 or later
-- CGO-enabled environment
-- C compiler (gcc)
-- Opus library
+- Go 1.24 以上
+- CGO 有効な環境
+- C コンパイラ (MinGW64 GCC)
+- pkg-config (pkgconfiglite)
+- **libdave v1.1.1** (Discord DAVE/E2EE プロトコル対応 — 下記参照)
 
 ## Building
 
 ### Windows
 
-#### Requirements
+#### 1. MSYS2 のインストール
 
-To build on Windows, you need to install MSYS2 and required packages:
-
-1. **Install MSYS2**
-   - Download the installer from https://www.msys2.org/
-   - Run the installer and follow the default installation (installs to `C:\msys64`)
-
-2. **Update MSYS2**
-   - Open "MSYS2 MSYS" from the Start Menu
-   - Run the following command:
-     ```bash
-     pacman -Syu
-     ```
-   - The terminal will close after the update. Open "MSYS2 MSYS" again and run:
-     ```bash
-     pacman -Su
-     ```
-
-3. **Install required packages**
-   - Open "MSYS2 MinGW64" from the Start Menu
-   - Run the following command:
-     ```bash
-     pacman -S mingw-w64-x86_64-gcc mingw-w64-x86_64-pkg-config mingw-w64-x86_64-opus
-     ```
-
-4. **Set environment variables**
-   - In PowerShell, add MinGW64 to your PATH:
-     ```powershell
-     $env:PATH += ";C:\msys64\mingw64\bin"
-     $env:CGO_ENABLED = "1"
-     ```
-
-5. **Build the application**
-   ```powershell
-   go build -o consonance-win.exe
+1. https://www.msys2.org/ からインストーラをダウンロードして実行（`C:\msys64` にインストール）
+2. "MSYS2 MSYS" を開き、アップデートを実施:
+   ```bash
+   pacman -Syu
+   pacman -Su
    ```
-   
-   Or using Makefile:
-   ```powershell
-   make build-windows
+3. MinGW64 の GCC をインストール:
+   ```bash
+   pacman -S mingw-w64-x86_64-gcc
    ```
+
+#### 2. pkg-config のインストール
+
+管理者権限の PowerShell で:
+```powershell
+choco install pkgconfiglite -y
+```
+
+#### 3. libdave のインストール
+
+PowerShell で:
+```powershell
+Invoke-WebRequest -Uri "https://raw.githubusercontent.com/disgoorg/godave/master/scripts/libdave_install.ps1" `
+    -OutFile "$env:TEMP\libdave_install.ps1"
+& "$env:TEMP\libdave_install.ps1" -Version "v1.1.1"
+```
+
+インストール後、新しい PowerShell を開き直すか以下を実行してパスを反映:
+```powershell
+$env:PKG_CONFIG_PATH = [System.Environment]::GetEnvironmentVariable("PKG_CONFIG_PATH", "User")
+$env:PATH = [System.Environment]::GetEnvironmentVariable("PATH", "User") + ";" + $env:PATH
+```
+
+#### 4. ビルド
+
+付属の PowerShell スクリプトを使うのが最も簡単:
+```powershell
+.\build-win.ps1
+```
+
+または `make`:
+```powershell
+make build-win
+```
+
+手動で実行する場合:
+```powershell
+$env:PKG_CONFIG_PATH = [System.Environment]::GetEnvironmentVariable("PKG_CONFIG_PATH", "User")
+$env:PATH = "C:\msys64\mingw64\bin;" + [System.Environment]::GetEnvironmentVariable("PATH", "User") + ";" + $env:PATH
+$env:CGO_ENABLED = "1"
+go build -o ConsoNance.exe .
+Copy-Item "$env:LOCALAPPDATA\libdave\bin\libdave.dll" "libdave.dll" -Force
+```
+
+#### 重要: Windows クロス CRT ヒープ問題への対処
+
+libdave.dll は MSVC でコンパイルされているため、MinGW GCC の `free()` で解放しようとするとヒープ破壊が発生する。
+この問題は `github.com/disgoorg/godave/libdave@v0.1.0` の `utils.go` に存在し、
+`C.free()` を `C.daveFree()` に置き換えることで修正される。
+
+ビルド前に以下で修正を適用する（`make fix-libdave` でも実行可能）:
+```powershell
+.\fix-libdave.ps1
+```
 
 ### Linux
 
@@ -306,7 +334,7 @@ Shows available commands.
 
 ### Version Management
 
-ConsoNance uses a simple version management system with the format `YY.MM.minor` (e.g., `25.12.1`):
+ConsoNance uses a simple version management system with the format `YY.MM.minor` (e.g., `26.03.0`):
 
 - **YY**: Year (2-digit)
 - **MM**: Month (2-digit)
@@ -316,20 +344,43 @@ To update the version:
 
 1. Edit the `Version` constant in `version.go`:
    ```go
-   const Version = "25.12.2"  // Update this value
+   const Version = "26.03.0"  // Update this value
    ```
 
 2. The version will be displayed:
    - On application startup (in logs and console)
    - In the `@Bot help` command response
 
-### Build Tags
+### Build Targets (Makefile)
 
-The project includes several build targets in the `Makefile`:
+| コマンド | 説明 |
+|---|---|
+| `make build-win` | Windows 向けビルド + libdave.dll コピー |
+| `make fix-libdave` | libdave クロス CRT ヒープ修正を適用 |
+| `make dist` | 配布用 zip を生成 (exe + dll + ライセンス) |
+| `make clean` | ビルド成果物を削除 |
 
-- `make build-win`: Build for Windows (PowerShell)
-- `make build-linux`: Build for Linux
-- `make build-mac`: Build for macOS
+### Distribution
+
+配布に必要なファイル:
+
+| ファイル | 説明 |
+|---|---|
+| `ConsoNance.exe` | 本体 |
+| `libdave.dll` | Discord DAVE 暗号化ライブラリ (MIT License) |
+| `LICENSE` | ConsoNance の GPL v3 ライセンス |
+| `NOTICE` | サードパーティライセンス表示 |
+
+`make dist` で `ConsoNance-vXX.XX.X-windows-x64.zip` が自動生成される。
+
+### Key Dependencies
+
+| ライブラリ | 用途 | リンク方式 |
+|---|---|---|
+| disgoorg/disgo v0.19.2 | Discord API (DAVE 対応) | 静的 |
+| discord/libdave v1.1.1 | DAVE E2EE 暗号化 | 動的 (DLL) |
+| gen2brain/malgo | オーディオキャプチャ | 静的 |
+| layeh.com/gopus | Opus エンコード | 静的 |
 
 ## License
 

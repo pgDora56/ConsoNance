@@ -1,29 +1,26 @@
-.PHONY: build run clean deps list-devices build-win build-windows build-linux build-mac
+.PHONY: build-win fix-libdave dist clean deploy-docs
 
-# Binary name
-BINARY_NAME=consonance
+BINARY_NAME = ConsoNance
+VERSION = $(shell powershell -Command "Select-String 'Version = ' version.go | ForEach-Object { $$_ -replace '.*\"(.+)\".*','$$1' }")
 
-# Build the application
-build:
-	go build -o $(BINARY_NAME) main.go
-
-# Run the application
-run: build
-	./$(BINARY_NAME)
-
-# Build for Windows (run in PowerShell)
-# Direct command: $env:PATH += ";C:\msys64\mingw64\bin"; $env:CGO_ENABLED=1; go build -o consonance-win.exe
+# Windows: ビルド + libdave.dll コピー
+# 前提: MSYS2 MinGW64, pkgconfiglite, libdave が必要 (README 参照)
 build-win:
-	powershell -Command "$$env:PATH += ';C:\msys64\mingw64\bin'; $$env:CGO_ENABLED=1; go build -o consonance-win.exe"
+	powershell -ExecutionPolicy Bypass -File build-win.ps1
 
-# Build for Mac ARM (Apple Silicon)
-build-mac-arm:
-	go build -o $(BINARY_NAME)-mac-arm main.go
+# libdave のクロス CRT ヒープバグを修正する
+# (MinGW の C.free() → DLL 付属の daveFree() に置き換え)
+fix-libdave:
+	powershell -ExecutionPolicy Bypass -File fix-libdave.ps1
 
-# Build for Mac Intel (x86_64)
-build-mac-intel:
-	go build -o $(BINARY_NAME)-mac-intel main.go
+# 配布用 zip を生成
+dist: build-win
+	powershell -ExecutionPolicy Bypass -Command "& { $$ver = (Get-Content version.go | Select-String 'Version = ') -replace '.*Version = .(.+)..*','$$1'; $$exe = 'ConsoNance-win-' + $$ver + '.exe'; $$zip = 'ConsoNance-v' + $$ver + '-windows-x64.zip'; Compress-Archive -Force -Path $$exe,libdave.dll,LICENSE,NOTICE -DestinationPath $$zip; Write-Host \"Created: $$zip\" }"
 
-# Deploy the documentation
+# ビルド成果物を削除
+clean:
+	powershell -Command "Remove-Item -ErrorAction SilentlyContinue ConsoNance-win-*.exe, libdave.dll, ConsoNance-v*-windows-x64.zip"
+
+# ドキュメントのデプロイ
 deploy-docs:
 	rsync -avz --delete docs/ nance:/deploy/consonance/docs/
